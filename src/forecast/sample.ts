@@ -2,6 +2,8 @@
 import { integer } from '../grid/mesh.js';
 import { scenario } from './input.js';
 import { forecast } from './run.js';
+import { InstrumentTimeline } from '../sensors/instrument.js';
+import type { InstrumentKind } from '../sensors/instrument.js';
 
 export function synthetic(width=6,height=4,stepCount=10) {
   const nx=integer(width,'横向格数',3,30), ny=integer(height,'纵向格数',3,30);
@@ -46,4 +48,70 @@ export function synthetic(width=6,height=4,stepCount=10) {
   const solved=forecast(scenario({...input,controls:trueControls}));
   for(let i=0;i<4;i++) stations[i].value=solved.match.readings[i].prediction!;
   return {...input,options:{...input.options,gradient:true}};
+}
+
+/**
+ * 带覆冰仪器的合成过程：同一台仪器跨多个报告窗，含一次短暂缺报、
+ * 一个饱和下限读数和一段温度越界的无效窗口，另附独立校准记录。
+ */
+export function instrumentedSample(width=6,height=5,stepCount=12) {
+  const base=synthetic(width,height,stepCount);
+  const epochs=stepCount;
+  const kinds:InstrumentKind[]=[
+    {key:'称重雨量计A',usableLow:-25,usableHigh:45,capacity:6,iceRate:.35,thawRate:.22,
+      boundary:.02,thresholdBand:.25},
+    {key:'翻斗雨量计B',usableLow:-10,usableHigh:45,capacity:4,iceRate:.5,thawRate:.12,
+      boundary:.02,thresholdBand:.25},
+  ];
+  const task=scenario({...base,stations:base.stations.slice(0,4),instruments:kinds,
+    controls:{warm:2.5,freeze:-1.4,moisture:.35}});
+  const truth=forecast(task);
+  const attach=(stationIndex:number,kind:InstrumentKind,windows:[number,number][],
+    forceMissing:[number,number][])=>{
+    const station=task.stations[stationIndex];
+    const temporary={...station,instrument:{kind:kind.key,initialIce:0,
+      reports:windows.map(([start,end])=>({start,end,status:'normal' as const,value:0,sigma:station.sigma})),
+      calibration:[]}};
+    const timeline=new InstrumentTimeline(task.mesh,temporary,kind,
+      Math.floor(task.options.memory/24));
+    for(let t=0;t<epochs;t++) timeline.advance(t,truth.deposited,task.steps[t].air.surface);
+    const reading=timeline.compare(timeline.map.coverage);
+    station.instrument={
+      kind:kind.key,initialIce:0,
+      reports:windows.map(([start,end])=>{
+        const isMissing=forceMissing.some(([a,b])=>a===start&&b===end);
+        const report=reading.reports!.find(r=>r.start===start&&r.end===end)!;
+        if(isMissing) return {start,end,status:'missing' as const,value:null,sigma:null};
+        if(report.outcome==='lower'||report.boundActive) {
+          return {start,end,status:'lower' as const,value:kind.capacity,sigma:station.sigma};
+        }
+        return {start,end,status:'normal' as const,value:report.predicted,sigma:station.sigma};
+      }),
+      calibration:[{key:station.key+'-校准',start:0,end:epochs,initialIce:0,
+        observations:windows.slice(0,2).map(([start,end])=>{
+          const report=reading.reports!.find(r=>r.start===start&&r.end===end)!;
+          return {start,end,status:report.outcome==='lower'?'lower' as const:'normal' as const,
+            value:report.outcome==='lower'?kind.capacity:report.predicted,sigma:station.sigma};
+        })}],
+    };
+  };
+  attach(1,kinds[0],[[2,5],[5,8],[8,12]],[[5,8]]);
+  attach(3,kinds[1],[[0,3]],[]);
+  return {label:task.label,grid:task.mesh.document(),mass:[...task.initial],
+    steps:task.steps.map(step=>({
+      dx:[...step.motion.dx],dy:[...step.motion.dy],surface:[...step.air.surface],
+      aloft:[...step.air.aloft],humidity:[...step.air.humidity],duration:step.air.duration,
+      fallout:[...step.fallout],injection:[...step.injection],
+    })),
+    stations:task.stations.map(v=>{
+      const row:Record<string,unknown>={
+        key:v.key,region:[v.region.x0,v.region.y0,v.region.x1,v.region.y1],start:v.start,end:v.end,
+        phases:[...v.phases],value:v.value,sigma:v.sigma,minimum:v.minimum};
+      if(v.instrument) row.instrument={
+        kind:v.instrument.kind,initialIce:v.instrument.initialIce,
+        reports:v.instrument.reports,calibration:v.instrument.calibration};
+      return row;
+    }),
+    controls:task.controls,options:task.options,
+    instruments:task.instruments.map(k=>({...k}))};
 }

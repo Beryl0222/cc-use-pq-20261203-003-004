@@ -39,9 +39,11 @@ export class Advance {
         discrepancy:before+inputMass-escape-deposited-remaining,phaseEscape:[...moved.escape]}};
   }
 
-  backward(details:Evaluation,route:Route,state:Float64Array,deposit:Float64Array,escape:Float64Array) {
+  backward(details:Evaluation,route:Route,state:Float64Array,deposit:Float64Array,escape:Float64Array,
+    airSeed?:{surface:Float64Array}) {
     const settled=this.settling.backward(details.converted,{airborne:state,deposited:deposit});
     const mixed=this.conversion.backward(details.transported,settled.mass);
+    if(airSeed) sumInPlace(mixed.air.surface,airSeed.surface);
     return {state:route.pullback(mixed.state,escape),fallout:settled.intensity,
       surface:mixed.air.surface,aloft:mixed.air.aloft,humidity:mixed.air.humidity};
   }

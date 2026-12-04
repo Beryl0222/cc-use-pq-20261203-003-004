@@ -3,21 +3,45 @@ import { area, integer, list, Mesh, need, number, object, rect, text, total, vec
   type Rect } from '../grid/mesh.js';
 import { CapacityError,PHASES } from '../grid/transport.js';
 
+export type ReportStatus = 'normal' | 'lower' | 'missing';
+export interface ReportInput {
+  start:number; end:number; status:ReportStatus; value:number|null; sigma:number|null;
+}
+export interface CalibrationInput {
+  key:string; start:number; end:number; initialIce:number; observations:ReportInput[];
+}
+export interface InstrumentBinding {
+  kind:string; initialIce:number; reports:ReportInput[]; calibration:CalibrationInput[];
+}
 export interface Station {
   key:string; region:Rect; start:number; end:number; phases:Float64Array;
-  value:number|null; sigma:number; minimum:number;
+  value:number|null; sigma:number; minimum:number; instrument?:InstrumentBinding;
 }
 export interface Footprint {ids:Uint32Array; coefficients:Float64Array; coverage:number}
+export type ReportOutcome = 'normal' | 'lower' | 'missing' | 'unavailable';
+export interface ReportResult {
+  start:number; end:number; reported:ReportStatus; outcome:ReportOutcome;
+  observed:number|null; predicted:number|null; bound:number|null;
+  residual:number|null; evidence:boolean; boundActive:boolean;
+  blockageBefore:number; blockageAfter:number; nearThreshold:boolean; iceSaturated:boolean;
+  gradientUseful:boolean;
+}
+export interface IceSummary {
+  initial:number; final:number; maximum:number; saturatedSteps:number;
+  thresholdSteps:number; unusableSteps:number;
+}
 export interface Reading {
   key:string; start:number; end:number; coverage:number; prediction:number|null;
   observed:number|null; residual:number|null; state:'scored'|'unobserved'|'outside';
+  instrument?:string; reports?:ReportResult[]; ice?:IceSummary;
 }
 export interface Match {readings:Reading[]; loss:number; scored:number}
 
 export function readStations(raw:unknown,steps:number):Station[] {
   const known=new Set<string>();
   return list(raw,'站点累计观测',0,3000,(one)=>{
-    const d=object(one,['key','region','start','end','phases','value','sigma','minimum']);
+    const d=object(one,['key','region','start','end','phases','value','sigma','minimum'],
+      ['instrument']);
     const key=text(d.key,'站点');
     need(!known.has(key),'站点观测编号重复 '+key);
     known.add(key);
@@ -25,9 +49,49 @@ export function readStations(raw:unknown,steps:number):Station[] {
     const end=integer(d.end,'积分终点',start+1,steps);
     const phases=vector(d.phases,'相态灵敏度',PHASES,0,1);
     need(total(phases)>0,'站点至少须接收一个相态');
-    return {key,start,end,phases,region:rect(d.region),value:d.value===null?null:number(d.value,'读数',0,1e12),
+    const station:Station={key,start,end,phases,region:rect(d.region),value:d.value===null?null:number(d.value,'读数',0,1e12),
       sigma:number(d.sigma,'标准差',1e-6,1e12),minimum:number(d.minimum,'有效覆盖阈值',1e-10,1)};
+    if(d.instrument!==undefined) station.instrument=readBinding(d.instrument,key,start,end,steps);
+    return station;
   });
+}
+
+function readReports(raw:unknown,low:number,high:number,label:string):ReportInput[] {
+  const seen=new Set<string>();
+  const rows=list(raw,label,1,400,(item)=>{
+    const q=object(item,['start','end','status'],['value','sigma']);
+    const start=integer(q.start,label+'起点',low,high-1);
+    const end=integer(q.end,label+'终点',start+1,high);
+    const status=q.status as ReportStatus;
+    need(status==='normal'||status==='lower'||status==='missing',label+'观测形态无效');
+    const value=q.value===undefined||q.value===null?null:number(q.value,label+'读数',0,1e12);
+    if(status==='missing') need(value===null,'缺报不能携带读数');
+    else need(value!==null,'有效观测必须给出数值或下限');
+    const sigma=q.sigma===undefined||q.sigma===null?null:number(q.sigma,label+'标准差',1e-6,1e12);
+    if(status==='normal') need(sigma!==null,'正常读数需要标准差');
+    return {start,end,status,value,sigma};
+  });
+  for(let i=1;i<rows.length;i++) {
+    need(rows[i].start>=rows[i-1].end,label+'时间窗必须按观测顺序且互不重叠');
+    need(!seen.has(rows[i].start+':'+rows[i].end),label+'窗口重复');
+    seen.add(rows[i].start+':'+rows[i].end);
+  }
+  return rows;
+}
+
+function readBinding(raw:unknown,key:string,low:number,high:number,steps:number):InstrumentBinding {
+  const d=object(raw,['kind','reports'],['initialIce','calibration']);
+  const kind=text(d.kind,'仪器型式');
+  const initialIce=d.initialIce===undefined?0:number(d.initialIce,'起始积冰',0,1);
+  const reports=readReports(d.reports,low,high,key+'报告');
+  const calibration=d.calibration===undefined?[]:list(d.calibration,'独立校准记录',0,200,(entry)=>{
+    const c=object(entry,['key','observations'],['initialIce','start','end']);
+    const recordKey=text(c.key,'校准记录');
+    const ice=c.initialIce===undefined?0:number(c.initialIce,'校准起始积冰',0,1);
+    const observations=readReports(c.observations,0,steps,recordKey);
+    return {key:recordKey,start:0,end:steps,initialIce:ice,observations};
+  });
+  return {kind,initialIce,reports,calibration};
 }
 
 export function footprint(mesh:Mesh,region:Rect,maxTerms:number):Footprint {

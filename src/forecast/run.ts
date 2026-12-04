@@ -2,6 +2,7 @@
 import { need, total } from '../grid/mesh.js';
 import { PHASES, Route, routing, CapacityError } from '../grid/transport.js';
 import { Observer, type Match } from '../sensors/footprint.js';
+import { InstrumentObserver } from '../sensors/instrument.js';
 import { Advance, sumInPlace, type LedgerRow } from './advance.js';
 import { fullBudget, layout, sections, type Budget } from './budget.js';
 import type { Scenario } from './input.js';
@@ -19,6 +20,16 @@ export interface ObjectiveSeed {
 export interface Forecast {
   field:Float64Array; deposited:Float64Array; exterior:Float64Array; ledger:LedgerRow[];
   match:Match; gradients?:Gradients; budget:Budget; largestRoute:number; executions:number; overlaps:number[];
+  instrumentGradients?:{surface:Float64Array[]; useful:Record<string,boolean>};
+}
+
+type AnyObserver=Observer|InstrumentObserver;
+
+function observerFor(task:Scenario,maximumTerms:number):AnyObserver {
+  return task.instruments.length
+    ? new InstrumentObserver(task.mesh,task.stations,task.steps.length,maximumTerms,
+        new Map(task.instruments.map(k=>[k.key,k])))
+    : new Observer(task.mesh,task.stations,task.steps.length,maximumTerms);
 }
 
 export function routeFor(task:Scenario,t:number,plan:Budget) {
@@ -27,7 +38,7 @@ export function routeFor(task:Scenario,t:number,plan:Budget) {
     Math.max(0,Math.min(20_000_000,Math.floor(plan.routeBudget/12))));
 }
 
-function planFor(task:Scenario,obs:Observer):Budget {
+function planFor(task:Scenario,obs:AnyObserver):Budget {
   if(task.options.gradient&&task.options.strategy==='auto') {
     const full=fullBudget(task.mesh.size,task.steps.length,obs.bytes,task.options);
     // 先核对宽廊道的稀疏表是否也能同时占用预算。
@@ -50,7 +61,7 @@ function seedArray(value:Float64Array|undefined,length:number) {
 export function forecast(task:Scenario,seed:ObjectiveSeed={}):Forecast {
   const cells=task.mesh.size, size=cells*PHASES, count=task.steps.length;
   need(task.options.gradient||!Object.keys(seed).length,'上游伴随需要启用反向执行');
-  const observers=new Observer(task.mesh,task.stations,count,Math.floor(task.options.memory/24));
+  const observers=observerFor(task,Math.floor(task.options.memory/24));
   const plan=planFor(task,observers);
   if(plan.routeBudget<0) throw new CapacityError('工作数组和输出已超出预算');
   const aggregate=new Float64Array(size);
@@ -77,16 +88,23 @@ export function forecast(task:Scenario,seed:ObjectiveSeed={}):Forecast {
     ledger.push(parts.ledger);
     sumInPlace(aggregate,parts.deposited);
     sumInPlace(exterior,new Float64Array(parts.ledger.phaseEscape));
-    observers.record(t,parts.deposited,readings);
+    if(observers instanceof InstrumentObserver) {
+      observers.record(t,parts.deposited,readings,task.steps[t].air.surface);
+    } else {
+      observers.record(t,parts.deposited,readings);
+    }
   }
   const match=observers.compare(readings);
   let gradients:Gradients|undefined;
+  let instrumentGradients:Forecast['instrumentGradients'];
   if(task.options.gradient) {
     let carry=seedArray(seed.ending,size);
     const deposit=seedArray(seed.deposited,size);
     const left=seedArray(seed.exterior,PHASES);
     const coefficients=seed.observations?seedArray(seed.observations,task.stations.length):undefined;
     const partials:StepAdjoint[]=Array(count);
+    const instrument=observers instanceof InstrumentObserver
+      ?observers.instrumentPullback(coefficients):null;
     for(const {start,end} of sections(count,plan.interval).reverse()) {
       const path:Float64Array[]=[];
       if(plan.strategy==='checkpoint') {
@@ -101,7 +119,9 @@ export function forecast(task:Scenario,seed:ObjectiveSeed={}):Forecast {
         const {parts,route,operator}=step(input,t);
         const local=observers.pullback(t,match.readings,coefficients);
         sumInPlace(local,deposit);
-        const adjoint=operator.backward(parts,route,carry,local,left);
+        if(instrument) sumInPlace(local,instrument.depositAdj[t]);
+        const airSeed=instrument?{surface:instrument.surfaceAdj[t]}:undefined;
+        const adjoint=operator.backward(parts,route,carry,local,left,airSeed);
         carry=adjoint.state;
         partials[t]={injection:carry,fallout:adjoint.fallout,surface:adjoint.surface,
           aloft:adjoint.aloft,humidity:adjoint.humidity};
@@ -112,8 +132,9 @@ export function forecast(task:Scenario,seed:ObjectiveSeed={}):Forecast {
       freeze:total(partials.map(s=>total(s.surface))),
       moisture:total(partials.map(s=>total(s.humidity))),
     }};
+    if(instrument) instrumentGradients={surface:instrument.surfaceAdj,useful:instrument.usefulness};
   }
-  return {field,deposited:aggregate,exterior,ledger,match,gradients,
+  return {field,deposited:aggregate,exterior,ledger,match,gradients,instrumentGradients,
     budget:{...plan,peak:plan.peak+maxRoute-((cells+1)*4+2*cells*8)},
     largestRoute:maxRoute,executions:evaluations,overlaps};
 }

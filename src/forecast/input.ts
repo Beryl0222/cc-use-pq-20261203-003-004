@@ -3,6 +3,7 @@ import { Mesh, flag, integer, list, number, object, text, vector, need } from '.
 import { PHASES, type Motion } from '../grid/transport.js';
 import { defaults, type Atmosphere, type Controls } from '../physics/phase.js';
 import { readStations, type Station } from '../sensors/footprint.js';
+import { readInstrumentKinds, type InstrumentKind } from '../sensors/instrument.js';
 
 export interface Forcing {
   motion:Motion;
@@ -23,6 +24,7 @@ export interface Scenario {
   stations:Station[];
   controls:Controls;
   options:Options;
+  instruments:InstrumentKind[];
 }
 
 const controlNames = ['warm','freeze','moisture'] as const;
@@ -63,15 +65,36 @@ function forcing(raw:unknown,m:Mesh):Forcing {
 }
 
 export function scenario(raw:unknown):Scenario {
-  const d=object(raw,['label','grid','mass','steps','stations'],['controls','options']);
+  const d=object(raw,['label','grid','mass','steps','stations'],['controls','options','instruments']);
   const geometry=object(d.grid,['x','y']);
   const mesh=new Mesh(geometry.x,geometry.y);
   const steps=list(d.steps,'天气步',1,200,(s)=>forcing(s,mesh));
+  const instruments=d.instruments===undefined?[]:readInstrumentKinds(d.instruments);
+  const stations=readStations(d.stations,steps.length);
+  if(instruments.length) {
+    const keys=new Set(instruments.map(x=>x.key));
+    for(const station of stations) {
+      if(station.instrument) need(keys.has(station.instrument.kind),
+        '站点 '+station.key+' 的仪器型式未登记');
+    }
+  } else {
+    need(stations.every(s=>!s.instrument),'提供覆冰站点时必须同时登记仪器型式');
+  }
   return {
     label:text(d.label,'运行编号'),mesh,initial:vector(d.mass,'起始量',mesh.size*PHASES,0,1e8),
-    steps,stations:readStations(d.stations,steps.length),
-    controls:controls(d.controls??{}),options:parsingOptions(d.options??{}),
+    steps,stations,
+    controls:controls(d.controls??{}),options:parsingOptions(d.options??{}),instruments,
   };
+}
+
+function instrumentDocument(s:Station) {
+  if(!s.instrument) return undefined;
+  return {kind:s.instrument.kind,initialIce:s.instrument.initialIce,
+    reports:s.instrument.reports.map(r=>({start:r.start,end:r.end,status:r.status,
+      value:r.value,sigma:r.sigma})),
+    calibration:s.instrument.calibration.map(c=>({key:c.key,initialIce:c.initialIce,
+      observations:c.observations.map(r=>({start:r.start,end:r.end,status:r.status,
+        value:r.value,sigma:r.sigma}))}))};
 }
 
 export function document(s:Scenario) {
@@ -82,10 +105,16 @@ export function document(s:Scenario) {
       aloft:[...step.air.aloft],humidity:[...step.air.humidity],duration:step.air.duration,
       fallout:[...step.fallout],injection:[...step.injection],
     })),
-    stations:s.stations.map(v=>({
-      key:v.key,region:[v.region.x0,v.region.y0,v.region.x1,v.region.y1],start:v.start,end:v.end,
-      phases:[...v.phases],value:v.value,sigma:v.sigma,minimum:v.minimum,
-    })),
+    stations:s.stations.map(v=>{
+      const row:Record<string,unknown>={
+        key:v.key,region:[v.region.x0,v.region.y0,v.region.x1,v.region.y1],start:v.start,end:v.end,
+        phases:[...v.phases],value:v.value,sigma:v.sigma,minimum:v.minimum};
+      if(v.instrument) row.instrument=instrumentDocument(v);
+      return row;
+    }),
     controls:s.controls,options:s.options,
+    ...(s.instruments.length?{instruments:s.instruments.map(k=>({key:k.key,usableLow:k.usableLow,
+      usableHigh:k.usableHigh,capacity:k.capacity,iceRate:k.iceRate,thawRate:k.thawRate,
+      boundary:k.boundary,thresholdBand:k.thresholdBand}))}:{}),
   };
 }

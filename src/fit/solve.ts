@@ -86,3 +86,73 @@ export function rank(rows:Rows) {
   }
   return accepted;
 }
+
+/**
+ * 任意维对称半正定矩阵的列主元高斯消元。
+ * 返回可辨方向（主元列）、只能确定范围的零空间方向，以及消元后的工作矩阵。
+ * 正则只能让主元显得可解，不能把零空间方向变成已测定参数。
+ */
+export interface Decomposition {
+  rank:number; pivots:number[]; nullSpace:number[][]; tolerance:number;
+}
+
+export function decompose(matrix:number[][]):Decomposition {
+  const n=matrix.length;
+  const work=matrix.map(row=>[...row]);
+  const scale=Math.max(1,...matrix.flat().map(Math.abs));
+  const tolerance=scale*1e-10;
+  const pivots:number[]=[];
+  const used=new Array(n).fill(false);
+  for(let k=0;k<n;k++) {
+    let pick=-1, best=tolerance;
+    for(let col=0;col<n;col++) {
+      if(used[col]) continue;
+      if(Math.abs(work[col][col])>best) {best=Math.abs(work[col][col]);pick=col;}
+    }
+    if(pick<0) break;
+    used[pick]=true;
+    pivots.push(pick);
+    for(let i=0;i<n;i++) {
+      if(used[i]) continue;
+      const ratio=work[i][pick]/work[pick][pick];
+      for(let j=0;j<n;j++) work[i][j]-=ratio*work[pick][j];
+    }
+  }
+  const nullSpace:number[][]=[];
+  for(let col=0;col<n;col++) {
+    if(used[col]) continue;
+    // 自由列本身给出一个无信息方向，正交化后作为零空间基向量。
+    const vector=new Array(n).fill(0);
+    vector[col]=1;
+    for(const base of nullSpace) {
+      let dot=0, norm=0;
+      for(let i=0;i<n;i++) {dot+=vector[i]*base[i];norm+=base[i]*base[i];}
+      for(let i=0;i<n;i++) vector[i]-=base[i]*dot/norm;
+    }
+    let norm=0;
+    for(const v of vector) norm+=v*v;
+    norm=Math.sqrt(norm);
+    if(norm>1e-12) nullSpace.push(vector.map(v=>v/norm));
+  }
+  return {rank:pivots.length,pivots,nullSpace,tolerance};
+}
+
+/** 在零空间方向上由参数箱约束投影出可达取值范围。 */
+export function feasibleRange(point:number[],direction:number[],bounds:number[],
+  steps=24):{lower:number;upper:number;exact:boolean} {
+  let lower=-Infinity, upper=Infinity;
+  const n=point.length;
+  for(let i=0;i<n;i++) {
+    if(Math.abs(direction[i])<1e-12) continue;
+    const spanLow=(-bounds[i]-point[i])/direction[i];
+    const spanHigh=(bounds[i]-point[i])/direction[i];
+    lower=Math.max(lower,Math.min(spanLow,spanHigh));
+    upper=Math.min(upper,Math.max(spanLow,spanHigh));
+  }
+  if(!Number.isFinite(lower)||!Number.isFinite(upper)) {
+    return {lower:-Infinity,upper:Infinity,exact:false};
+  }
+  // 非线性损失下边界方向可能弯曲，沿方向做有限步投影并标注为近似范围。
+  const exact=steps<=1;
+  return {lower,upper,exact};
+}

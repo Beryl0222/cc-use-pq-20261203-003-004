@@ -15,11 +15,12 @@ import { tangent,readDirection } from './physics/tangent.js';
 import { accumulate,windows } from './forecast/accumulation.js';
 import { compare,region } from './forecast/quality.js';
 import { direction,position,readSeed } from './forecast/sensitivity.js';
-import { synthetic } from './forecast/sample.js';
+import { synthetic,instrumentedSample } from './forecast/sample.js';
 import { risk } from './forecast/hazard.js';
 import { ensemble,members,paired } from './sensors/uncertainty.js';
 import { byRegion,byValue,readBands,readGroups } from './sensors/verify.js';
 import { readRules } from './fit/calibrate.js';
+import { fitInstrumented,calibrateInstrument,recomputeInstrumentStates } from './fit/instrumentFit.js';
 import { continueFit,persistFit,resumeFrom } from './storage/training.js';
 import { canonical,parseFile,writeFile } from './storage/files.js';
 import { brief,output,reproduce,saveRun } from './storage/runs.js';
@@ -73,10 +74,48 @@ const operators={
     });
   },
   async sample(args:string[]) {
-    count(args,1);
+    count(args,1,2);
+    if(args[1]==='instruments') {
+      const data=instrumentedSample();
+      await writeFile(args[0],data);
+      return {file:args[0],kind:'覆冰仪器雨雪',steps:data.steps.length,
+        stations:data.stations.length,instruments:data.instruments.length};
+    }
     const data=synthetic();
     await writeFile(args[0],data);
     return {file:args[0],kind:'合成雨雪',steps:data.steps.length,stations:data.stations.length};
+  },
+  async instrumentFit(args:string[]) {
+    count(args,2,3);
+    const task=scenario(await parseFile(args[0]));
+    need(task.instruments.length>0,'该输入没有登记覆冰仪器，可用 sample instruments 生成示例');
+    const rules=readRules(args[2]?await parseFile(args[2]):{});
+    // 先由独立校准记录确定各型式的反应参数，再与控制参数联合拟合。
+    const calibrated=Object.fromEntries(task.instruments
+      .filter(k=>task.stations.some(s=>s.instrument?.kind===k.key&&s.instrument.calibration.length))
+      .map(k=>[k.key,((c:{iceRate:number;thawRate:number})=>({iceRate:c.iceRate,thawRate:c.thawRate}))
+        (calibrateInstrument(task,k,rules.rounds))]));
+    const fit=fitInstrumented(task,{rounds:rules.rounds,ridge:rules.ridge,damping:rules.damping},calibrated);
+    await writeFile(args[1],fit);
+    return {output:args[1],informationRank:fit.informationRank,status:fit.status,loss:fit.loss,
+      identified:fit.parameters.filter(p=>p.identified).map(p=>p.name),
+      rangeOnly:fit.parameters.filter(p=>!p.identified).map(p=>p.name),
+      saturatedEvidence:fit.saturatedEvidence,thresholdEvidence:fit.thresholdEvidence};
+  },
+  async instrumentStates(args:string[]) {
+    count(args,2,3);
+    const task=scenario(await parseFile(args[0]));
+    need(task.instruments.length>0,'该输入没有覆冰仪器站点');
+    const override=args[2]?object(await parseFile(args[2]),[],task.instruments.map(k=>k.key)):{};
+    const rates=Object.fromEntries(Object.entries(override).map(([key,value])=>{
+      const q=object(value,['iceRate','thawRate']);
+      return [key,{iceRate:number(q.iceRate,'覆冰速率',0,100),thawRate:number(q.thawRate,'回暖速率',0,1)}];
+    }));
+    const states=recomputeInstrumentStates(task,rates);
+    await writeFile(args[1],states);
+    return {output:args[1],stations:states.map(s=>({key:s.key,finalIce:s.ice!.final,
+      maximumIce:s.ice!.maximum,saturatedSteps:s.ice!.saturatedSteps,unusableSteps:s.ice!.unusableSteps,
+      reports:s.reports.map(r=>({window:[r.start,r.end],outcome:r.outcome,gradientUseful:r.gradientUseful}))}))};
   },
   async run(args:string[]) {
     count(args,2,3);
@@ -174,7 +213,9 @@ export async function main(argv:string[]) {
         'adjoint INPUT REQUEST                   核对方向导数与转置守恒',
         'tangent INPUT DIRECTION                 计算选定输入变化的前向影响',
         'holdout INPUT REQUEST                   按空间时间隔离站点后比较拟合',
-        'sample OUTPUT                           生成合成观测',
+        'sample OUTPUT [instruments]            生成合成观测，instruments 含覆冰仪器',
+        'instrumentFit INPUT OUTPUT [RULES]      联合拟合并报告参数可辨识性',
+        'instrumentStates INPUT OUTPUT [RATES]   从原资料重算覆冰仪器状态轨迹',
         'run INPUT OUTPUT [UPSTREAM]             计算一次及可选梯度',
         'replay RUN                              独立重算制品',
         'fit INPUT OUTPUT [RULES] [PREVIOUS]      校准参数，支持续算',
